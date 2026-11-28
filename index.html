@@ -785,8 +785,16 @@ function searchSheet() { sheet("🔎 Search everything", `<input type="text" id=
       + (ps.length ? `<div class="day">${ps.length} photos</div><div class="photos">${ps.map(p => `<button class="ph" data-ph="${p.id}"><span class="b">${esc(p.item)}</span></button>`).join("")}</div>` : "") + (ms.length ? `<div class="day">${ms.length} emails</div><div class="card list">${ms.map(mailRow).join("")}</div>` : "") || `<div class="empty">Nothing found.</div>`;
     $$("[data-f]", el).forEach(b => b.onclick = () => { close(); S.tab = "files"; go(b.dataset.f); }); const ids = ps.map(p => p.id);
     $$("[data-ph]", el).forEach(async b => { const p = S.photos.find(x => x.id === b.dataset.ph); b.style.backgroundImage = `url(${await urlOf(p.flatThumb || p.thumb)})`; b.onclick = () => { close(); openViewer(ids, ids.indexOf(p.id)); }; }); wireMails(el); }; }); }
+// 27 Nov: the team schedule (Secretary's Shifts) lives next to SiteBook as shifts.html and opens over it.
+function teamSchedule() {
+  const o = document.createElement("div"); o.style.cssText = "position:fixed;inset:0;z-index:300;background:var(--paper);display:flex;flex-direction:column";
+  o.innerHTML = `<div class="top" style="position:static"><button class="ib" id="tsx" title="Back to SiteBook">←</button><h1>Team schedule<small>${esc(S.kv.company?.name || "")}</small></h1><a class="ib" href="shifts.html" target="_blank" rel="noopener" title="Open in its own tab">↗</a></div>
+    <iframe src="shifts.html" title="Team schedule" style="flex:1;border:0;width:100%;background:var(--paper)"></iframe>`;
+  document.body.append(o); o.querySelector("#tsx").onclick = () => o.remove();
+}
 function menu() { sheet("☰ SiteBook", `<div class="card list">
   <button class="it" data-a="gd"><span class="ic">🧭</span><span><div class="tt">Setup guide</div><div class="ss">The step-by-step start, any time</div></span></button>
+  <button class="it" data-a="sched"><span class="ic">🗓</span><span><div class="tt">Team schedule</div><div class="ss">Who works when: fair shifts, time off, call-outs, and a phone app for the team</div></span></button>
   <button class="it" data-a="set"><span class="ic">⚙️</span><span><div class="tt">Your company, logo and team</div></span></button>
   <button class="it" data-a="bak"><span class="ic">💾</span><span><div class="tt">Backup everything</div><div class="ss">One zip with every photo and email; keep it in OneDrive, or open it on another device</div></span></button>
   <label class="it" style="cursor:pointer"><span class="ic">📥</span><span><div class="tt">Restore or merge a backup</div><div class="ss">Adds what's missing; never overwrites</div></span><input type="file" id="rf" accept=".zip" hidden></label>
@@ -795,7 +803,7 @@ function menu() { sheet("☰ SiteBook", `<div class="card list">
   <p style="color:var(--dim);font-size:12.5px;text-align:center">${S.photos.filter(p => !p.gone).length} photos · ${S.mails.filter(m => !m.gone).length} emails · <span id="quota"></span></p>`, (el, close) => {
   navigator.storage?.estimate?.().then(e => $("#quota", el).textContent = `${(e.usage / 1e9).toFixed(2)} GB used of ${(e.quota / 1e9).toFixed(0)} GB on this device`);
   $("#rf", el).onchange = e => { close(); e.target.files[0] && restore(e.target.files[0]); };
-  $$("[data-a]", el).forEach(b => b.onclick = () => { close(); ({ gd: setupGuide, set: settingsSheet, bak: backup,
+  $$("[data-a]", el).forEach(b => b.onclick = () => { close(); ({ gd: setupGuide, sched: teamSchedule, set: settingsSheet, bak: backup,
     ins: () => sheet("📲 On the home screen", `<ol class="help"><li>Open SiteBook in <b>Safari</b> on the iPhone.</li><li>Tap <b>Share</b> (the square with the arrow), then <b>Add to Home Screen</b>.</li><li>It opens full screen like any app, and works with no signal.</li></ol><p class="help">Ask the phone to keep the photos safe: SiteBook asks once for <b>persistent storage</b> so the iPhone never clears it on its own. Still make a Backup now and then.</p>`),
     abt: () => sheet("🤍 SiteBook", `<p class="help">Made for <b>${esc(S.kv.company.name)}</b>, from your own answers: photos filed the way you work, emails kept with their attachments, reports in your layout, and the pay-app math done for you.</p><p class="help">It's one file. It runs on your iPhone, iPad, Mac or PC, needs no account, and keeps everything on your device until you save or send it. Built with care, ${new Date().getFullYear()}.</p>`) })[b.dataset.a](); }); }); }
 $("#bsearch").onclick = searchSheet; $("#bhelp").onclick = help; $("#bmenu").onclick = menu;
