@@ -181,7 +181,7 @@ DB.del = (s, id) => DB.tx(s, "readwrite", x => x.delete(id));
 const S = { nodes: [], photos: [], plans: [], mails: [], prices: [], kv: {}, cur: null, tab: "files", sticky: null };
 async function loadAll() {
   [S.nodes, S.photos, S.plans, S.mails, S.prices] = await Promise.all(["nodes", "photos", "plans", "mails", "prices"].map(DB.all));
-  for (const r of await DB.all("kv")) S.kv[r.id] = r.v;
+  for (const r of await DB.all("kv")) if (r.id !== "sync_dir") S.kv[r.id] = r.v;
   if (!S.kv.company) S.kv.company = { name: "", short: "", tagline: "", people: [], me: "", email: "", logo: null, logoV: null };
   if (!S.prices.length) S.prices = defaultPrices(), await Promise.all(S.prices.map(p => DB.put("prices", p)));
 }
@@ -239,7 +239,7 @@ const HELP = {
     "On a Mac or PC, <b>Save to a folder</b> writes it straight into OneDrive (pick your OneDrive folder once). On an iPhone it makes one zip file you can save to Files / OneDrive.",
     "Also use <b>Backup</b> (☰ menu) now and then: it moves everything to another device or person."],
   settings: ["Your company name, logo, colours and people. The logo goes on every report and notice.",
-    "Everything stays on this device. Backup / Restore moves it between phones and computers, and the folder save keeps OneDrive up to date."],
+    "Everything stays on this device. ☰ › Phone ⇄ PC moves new things through your own OneDrive (the PC watches the folder), and Backup / Restore still moves everything at once."],
 };
 function help() { const k = S.viewer ? "viewer" : S.tab; sheet("Help", `<ul class="help">${(HELP[k] || HELP.files).map(x => `<li>${x}</li>`).join("")}</ul><p class="help" style="color:var(--dim)">Every screen has this <b>?</b> button.</p>`); }
 
@@ -770,14 +770,90 @@ function settingsSheet() { const co = S.kv.company;
     $("#sl", el).onchange = async e => { const f = e.target.files[0]; if (f) { logo = await putBlob(f); showL(); } };
     $("#sok", el).onclick = async () => { const old = structuredClone(co); Object.assign(co, { name: $("#sn", el).value.trim() || co.name, short: $("#ss", el).value.trim(), tagline: $("#st", el).value.trim(), logo, me: $("#sm", el).value.trim(), email: $("#se", el).value.trim(), people: $("#sp", el).value.split(",").map(s => s.trim()).filter(Boolean) });
       await kv("company", co); await refreshLogo(); close(); undoable("Saved", async () => { S.kv.company = old; await kv("company", old); await refreshLogo(); render(); }); render(); }; }); }
-async function backup() { toast("Packing everything…"); const z = zipper(); const meta = { app: "SiteBook", v: 1, made: Date.now(), nodes: S.nodes, photos: S.photos, plans: S.plans, mails: S.mails, prices: S.prices, kv: S.kv };
-  await z.add("sitebook.json", JSON.stringify(meta)); for (const r of await DB.all("blobs")) await z.add("blobs/" + r.id, r.b);
-  const a = document.createElement("a"); a.href = URL.createObjectURL(z.blob()); a.download = `SiteBook backup ${dkey(Date.now())}.zip`; a.click(); toast("Backup made: keep it in OneDrive"); }
-async function restore(f) { try { const files = unzip(await f.arrayBuffer()); const meta = JSON.parse(new TextDecoder().decode(files.get("sitebook.json"))); if (meta.app !== "SiteBook") throw new Error("not a SiteBook backup");
-    let n = 0; for (const [k, u] of files) if (k.startsWith("blobs/")) { const id = k.slice(6); if (!(await DB.get("blobs", id))) { await DB.put("blobs", { id, b: new Blob([u.slice()]) }); n++; } }
-    const merge = async (st, list) => { for (const r of list) { if (!S[st].some(x => x.id === r.id)) { S[st].push(r); await DB.put(st, r); } } };
-    for (const st of ["nodes", "photos", "plans", "mails", "prices"]) await merge(st, meta[st] || []); for (const [k, v] of Object.entries(meta.kv || {})) if (!(k in S.kv) || k.startsWith("payapps_")) await kv(k, v);
-    toast(`Restored: ${meta.photos.length} photos, ${meta.mails.length} emails (nothing here was overwritten)`); await refreshLogo(); render(); } catch (e) { toast("Couldn't restore: " + e.message); } }
+// 27 Nov: phone <-> PC through the firm's own OneDrive. No server: SiteBook packs what's new into a small zip,
+// the phone sends it to OneDrive (share menu), and the desktop watches that OneDrive folder and merges anything new.
+const STORES = ["nodes", "photos", "plans", "mails", "prices"];
+const kvForPack = () => Object.fromEntries(Object.entries(S.kv).filter(([k]) => !k.startsWith("sync_")));
+async function packZip(onlyNew) {            // onlyNew: just what this device hasn't sent before
+  const sent = new Set(onlyNew ? S.kv.sync_sent || [] : []), z = zipper(), meta = { app: "SiteBook", v: 1, made: Date.now(), from: S.kv.sync_name || "", kv: kvForPack() };
+  let n = 0; for (const st of STORES) { meta[st] = S[st].filter(r => !sent.has(r.id)); n += st === "prices" ? 0 : meta[st].length; }
+  if (onlyNew && !n) return { blob: null, n: 0, ids: [] };      // nothing new: don't touch the pictures at all
+  await z.add("sitebook.json", JSON.stringify(meta)); const ids = STORES.flatMap(st => meta[st].map(r => r.id));
+  for (const id of await DB.tx("blobs", "readonly", x => x.getAllKeys())) if (!sent.has("b:" + id)) { const r = await DB.get("blobs", id); if (r) { await z.add("blobs/" + id, r.b); ids.push("b:" + id); } }
+  return { blob: z.blob(), n, ids };
+}
+const markSent = ids => kv("sync_sent", [...new Set([...(S.kv.sync_sent || []), ...ids])]);
+const stamp = () => { const d = new Date(), t = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${t(d.getMonth() + 1)}-${t(d.getDate())} ${t(d.getHours())}.${t(d.getMinutes())}.${t(d.getSeconds())}`; };
+async function backup() { toast("Packing everything…"); const { blob } = await packZip(false);
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `SiteBook backup ${dkey(Date.now())}.zip`; a.click(); toast("Backup made: keep it in OneDrive"); }
+async function sendToPC(all) {
+  if (!S.kv.sync_name) { const nm = prompt("A short name for this device, so the PC knows where things came from (e.g. David's iPhone):", ""); if (nm === null) return; await kv("sync_name", nm.trim().slice(0, 40)); }
+  toast("Packing what's new…"); const { blob, n, ids } = await packZip(!all);
+  if (!n && !all) return toast("Nothing new to send: the PC already has everything from here");
+  const file = new File([blob], `SiteBook from ${safe(S.kv.sync_name || "phone")} ${stamp()}.zip`, { type: "application/zip" });
+  try {
+    if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: "SiteBook" }); }
+    else { const a = document.createElement("a"); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); }
+    await markSent(ids); toast(`Sent ${n} new item${n === 1 ? "" : "s"}. Save it into the SiteBook folder in OneDrive and the PC picks it up`);
+  } catch (e) { if (e.name !== "AbortError") toast("Couldn't send: " + e.message); }
+}
+async function restore(f, quiet) { try { const files = unzip(await f.arrayBuffer()); const meta = JSON.parse(new TextDecoder().decode(files.get("sitebook.json"))); if (meta.app !== "SiteBook") throw new Error("not a SiteBook backup");
+    let n = 0, added = 0; for (const [k, u] of files) if (k.startsWith("blobs/")) { const id = k.slice(6); if (!(await DB.get("blobs", id))) { await DB.put("blobs", { id, b: new Blob([u.slice()]) }); n++; } }
+    const merge = async (st, list) => { for (const r of list) { if (!S[st].some(x => x.id === r.id)) { S[st].push(r); await DB.put(st, r); if (st !== "prices") added++; } } };
+    for (const st of STORES) await merge(st, meta[st] || []); for (const [k, v] of Object.entries(meta.kv || {})) if (!k.startsWith("sync_") && (!(k in S.kv) || k.startsWith("payapps_"))) await kv(k, v);
+    // what came in from elsewhere never needs sending back out
+    await markSent([...STORES.flatMap(st => (meta[st] || []).map(r => r.id)), ...[...files.keys()].filter(k => k.startsWith("blobs/")).map(k => "b:" + k.slice(6))]);
+    if (!quiet) toast(`Restored: ${(meta.photos || []).length} photos, ${(meta.mails || []).length} emails (nothing here was overwritten)`); await refreshLogo(); render(); return added; } catch (e) { toast("Couldn't restore: " + e.message); return 0; } }
+async function getFromPC(list) { let a = 0; for (const f of list) a += await restore(f, true); toast(a ? `Added ${a} new item${a === 1 ? "" : "s"} (nothing here was overwritten)` : "All up to date: nothing new in there"); }
+
+/* ---- the desktop side: watch the OneDrive folder ---- */
+const SYNC = { dir: null, timer: 0, busy: false, err: 0 };
+const handleGet = () => DB.get("kv", "sync_dir").then(r => r?.v || null);
+async function syncPick() { let dir; try { dir = await showDirectoryPicker({ mode: "readwrite", id: "sitebook-sync" }); } catch { return; }
+  await DB.put("kv", { id: "sync_dir", v: dir }); if (!S.kv.sync_name) await kv("sync_name", "PC"); await syncStart(dir, true); }
+async function syncStart(dir, fresh) {
+  if ((await dir.queryPermission({ mode: "readwrite" })) !== "granted" && (await dir.requestPermission({ mode: "readwrite" })) !== "granted") return syncBanner(dir);
+  SYNC.dir = dir; $("#syncbar")?.remove(); clearInterval(SYNC.timer); SYNC.timer = setInterval(syncTick, 5000); await syncTick();
+  if (fresh) toast(`Watching "${dir.name}": new things from the phones show up here on their own`); drawSyncDot();
+}
+async function syncTick() {
+  if (!SYNC.dir || SYNC.busy || document.hidden) return; SYNC.busy = true;
+  try {
+    const seen = new Set(S.kv.sync_seen || []); let a = 0;
+    for await (const [name, h] of SYNC.dir.entries()) {
+      if (h.kind !== "file" || !/^SiteBook .*\.zip$/i.test(name)) continue; const f = await h.getFile(), key = `${name}|${f.size}|${f.lastModified}`;
+      if (seen.has(key)) continue; if (Date.now() - f.lastModified < 3000) continue;       // still arriving from OneDrive
+      a += await restore(f, true); seen.add(key);
+    }
+    // what this PC added goes into the folder too, so the phones can fetch it (📥 Get from my PC)
+    const { blob, n, ids } = await packZip(true);
+    if (n) { const nm = `SiteBook from ${safe(S.kv.sync_name || "PC")} ${stamp()}.zip`, fh = await SYNC.dir.getFileHandle(nm, { create: true }), w = await fh.createWritable(); await w.write(blob); await w.close();
+      const f = await fh.getFile(); seen.add(`${nm}|${f.size}|${f.lastModified}`); await markSent(ids); }
+    await kv("sync_seen", [...seen].slice(-2000)); if (a) toast(`🔁 ${a} new item${a === 1 ? "" : "s"} came in from the phones`); SYNC.err = 0;
+  } catch (e) { if (++SYNC.err === 3) toast("OneDrive folder isn't reachable right now; SiteBook keeps trying"); }
+  finally { SYNC.busy = false; drawSyncDot(); }
+}
+function drawSyncDot() { const b = $("#bmenu"); if (b) b.title = SYNC.dir ? `Menu · syncing with "${SYNC.dir.name}"` : "Menu"; }
+function syncBanner(dir) { if ($("#syncbar")) return; const d = document.createElement("div"); d.id = "syncbar";
+  d.style.cssText = "position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:250;background:var(--card,#fff);border:1px solid var(--line,#ccc);border-radius:14px;padding:10px 14px;box-shadow:0 6px 24px #0003;display:flex;gap:10px;align-items:center";
+  d.innerHTML = `<span>🔁 Keep syncing with <b>${esc(dir.name)}</b>?</span><button class="btn g">Turn on</button><button class="btn">Not now</button>`;
+  const [on, off] = d.querySelectorAll("button"); on.onclick = () => syncStart(dir, true); off.onclick = () => d.remove(); document.body.append(d); }
+function syncSheet() { const can = "showDirectoryPicker" in window;
+  sheet("🔁 Phone ⇄ PC through OneDrive", `<ol class="help">
+    <li><b>On the PC</b> (Edge or Chrome): ${can ? "" : "<i>this browser can't watch folders; open SiteBook in Edge.</i> "}pick the <b>SiteBook</b> folder inside your OneDrive (make one if it isn't there). SiteBook watches it while it's open and adds anything new on its own. Closed is fine: it catches up next time.</li>
+    <li><b>On the phone</b>: <b>📤 Send to my PC</b>, then choose <b>Save to Files › OneDrive › SiteBook</b>. Only what's new is sent.</li>
+    <li><b>Back the other way</b>: what the PC adds lands in the same folder. On the phone, <b>📥 Get from my PC</b> and pick those zips.</li></ol>
+    <p class="help">Nothing goes anywhere but your own OneDrive, and nothing is ever overwritten: things are only added.</p>
+    <div class="card list">
+    ${can ? `<button class="it" id="spk"><span class="ic">📁</span><span><div class="tt">${SYNC.dir ? `Watching "${esc(SYNC.dir.name)}": pick another folder` : "Watch the OneDrive folder (this PC)"}</div><div class="ss">Checks every few seconds while SiteBook is open</div></span></button>` : ""}
+    ${SYNC.dir ? `<button class="it" id="sof"><span class="ic">⏸</span><span><div class="tt">Stop watching</div></span></button>` : ""}
+    <button class="it" id="ssn"><span class="ic">📤</span><span><div class="tt">Send to my PC</div><div class="ss">What's new on this device, as one small zip</div></span></button>
+    <label class="it" style="cursor:pointer"><span class="ic">📥</span><span><div class="tt">Get from my PC</div><div class="ss">Pick one or more SiteBook zips from OneDrive</div></span><input type="file" id="sgf" accept=".zip" multiple hidden></label>
+    <button class="it" id="sal"><span class="ic">♻️</span><span><div class="tt">Send everything again</div><div class="ss">If the PC is new or was reset</div></span></button></div>`, (el, close) => {
+    $("#spk", el) && ($("#spk", el).onclick = () => { close(); syncPick(); });
+    $("#sof", el) && ($("#sof", el).onclick = async () => { close(); clearInterval(SYNC.timer); SYNC.dir = null; await DB.del("kv", "sync_dir"); drawSyncDot(); toast("Stopped watching (the folder and its files are untouched)"); });
+    $("#ssn", el).onclick = () => { close(); sendToPC(false); }; $("#sal", el).onclick = () => { close(); sendToPC(true); };
+    $("#sgf", el).onchange = e => { close(); e.target.files.length && getFromPC([...e.target.files]); }; }); }
 function searchSheet() { sheet("🔎 Search everything", `<input type="text" id="q" placeholder="A unit, words, a tag, an item ID, an email subject…"><div id="res" style="margin-top:10px"></div>`, (el, close) => { const i = $("#q", el); setTimeout(() => i.focus(), 60);
   i.oninput = () => { const q = i.value.trim().toLowerCase(); if (q.length < 2) return $("#res", el).innerHTML = "";
     const fs = S.nodes.filter(n => n.name.toLowerCase().includes(q)).slice(0, 8), ps = S.photos.filter(p => !p.gone && `${p.item} ${p.desc} ${p.tags.join(" ")} ${p.type} ${pathText(p.node)}`.toLowerCase().includes(q)).slice(0, 60), ms = S.mails.filter(x => !x.gone && `${x.subject} ${x.from} ${x.to} ${x.text.slice(0, 4000)} ${x.atts.map(a => a.name).join(" ")}`.toLowerCase().includes(q)).slice(0, 20);
@@ -796,6 +872,7 @@ function menu() { sheet("☰ SiteBook", `<div class="card list">
   <button class="it" data-a="gd"><span class="ic">🧭</span><span><div class="tt">Setup guide</div><div class="ss">The step-by-step start, any time</div></span></button>
   <button class="it" data-a="sched"><span class="ic">🗓</span><span><div class="tt">Team schedule</div><div class="ss">Who works when: fair shifts, time off, call-outs, and a phone app for the team</div></span></button>
   <button class="it" data-a="set"><span class="ic">⚙️</span><span><div class="tt">Your company, logo and team</div></span></button>
+  <button class="it" data-a="sync"><span class="ic">🔁</span><span><div class="tt">Phone ⇄ PC (OneDrive)</div><div class="ss">Send to my PC · Get from my PC · the PC watches your OneDrive folder</div></span></button>
   <button class="it" data-a="bak"><span class="ic">💾</span><span><div class="tt">Backup everything</div><div class="ss">One zip with every photo and email; keep it in OneDrive, or open it on another device</div></span></button>
   <label class="it" style="cursor:pointer"><span class="ic">📥</span><span><div class="tt">Restore or merge a backup</div><div class="ss">Adds what's missing; never overwrites</div></span><input type="file" id="rf" accept=".zip" hidden></label>
   <button class="it" data-a="ins"><span class="ic">📲</span><span><div class="tt">Put SiteBook on the iPhone home screen</div></span></button>
@@ -803,7 +880,7 @@ function menu() { sheet("☰ SiteBook", `<div class="card list">
   <p style="color:var(--dim);font-size:12.5px;text-align:center">${S.photos.filter(p => !p.gone).length} photos · ${S.mails.filter(m => !m.gone).length} emails · <span id="quota"></span></p>`, (el, close) => {
   navigator.storage?.estimate?.().then(e => $("#quota", el).textContent = `${(e.usage / 1e9).toFixed(2)} GB used of ${(e.quota / 1e9).toFixed(0)} GB on this device`);
   $("#rf", el).onchange = e => { close(); e.target.files[0] && restore(e.target.files[0]); };
-  $$("[data-a]", el).forEach(b => b.onclick = () => { close(); ({ gd: setupGuide, sched: teamSchedule, set: settingsSheet, bak: backup,
+  $$("[data-a]", el).forEach(b => b.onclick = () => { close(); ({ gd: setupGuide, sched: teamSchedule, sync: syncSheet, set: settingsSheet, bak: backup,
     ins: () => sheet("📲 On the home screen", `<ol class="help"><li>Open SiteBook in <b>Safari</b> on the iPhone.</li><li>Tap <b>Share</b> (the square with the arrow), then <b>Add to Home Screen</b>.</li><li>It opens full screen like any app, and works with no signal.</li></ol><p class="help">Ask the phone to keep the photos safe: SiteBook asks once for <b>persistent storage</b> so the iPhone never clears it on its own. Still make a Backup now and then.</p>`),
     abt: () => sheet("🤍 SiteBook", `<p class="help">Made for <b>${esc(S.kv.company.name)}</b>, from your own answers: photos filed the way you work, emails kept with their attachments, reports in your layout, and the pay-app math done for you.</p><p class="help">It's one file. It runs on your iPhone, iPad, Mac or PC, needs no account, and keeps everything on your device until you save or send it. Built with care, ${new Date().getFullYear()}.</p>`) })[b.dataset.a](); }); }); }
 $("#bsearch").onclick = searchSheet; $("#bhelp").onclick = help; $("#bmenu").onclick = menu;
@@ -813,6 +890,8 @@ document.addEventListener("dragover", e => { if ([...(e.dataTransfer?.items || [
 (async () => { try { await loadAll(); } catch (e) { $("#main").innerHTML = `<div class="empty">This browser won't let SiteBook keep files (${esc(e.message)}). In Safari, turn off Private Browsing.</div>`; return; }
   navigator.storage?.persist?.(); await refreshLogo(); try { history.replaceState({ cur: null, tab: "files" }, ""); } catch { } render();
   if (!S.kv.setupDone) setTimeout(setupGuide, 350);
+  if ("showDirectoryPicker" in window) handleGet().then(d => d && syncStart(d, false)).catch(() => { });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) syncTick(); });
 })();
 
 /* ================= the setup guide: walks a new person through getting SiteBook ready for their company ================= */
